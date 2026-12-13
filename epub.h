@@ -1,13 +1,19 @@
 #ifndef EPUB_H_
 #define EPUB_H_
-#endif
 
 #define TEMPDIR "/tmp/"
 
-static temp_epub_dir;
+#include <stdbool.h>
+#include <limits.h>
 
-void create_epub_temp(const char* epub_file);
+static char temp_epub_dir[PATH_MAX];
 
-void extract_epub(const char* epub_path);
+bool create_epub_temp(char* epub_file);
 
-void get_content_map(
+bool extract_epub(const char* epub_path);
+
+void get_content_map();
+
+bool delete_epub_dir();
+
+#endif
