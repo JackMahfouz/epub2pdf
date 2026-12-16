@@ -1,16 +1,22 @@
-cmake_minimum_required(VERSION 4.4)
+cmake_minimum_required(VERSION 4.3.0)
 project(epub2pdf C)
 
-set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD 23)
 
-include_directories(.)
+include_directories(
+        .
+        include
+)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBZIP REQUIRED IMPORTED_TARGET libzip)
 
 add_executable(epub2pdf
-        epub.h
+        include/epub.h
         epub2pdf.c
         epub.c
+        content_map.c
+        include/content_map.h
 )
+
 
 target_link_libraries(epub2pdf PRIVATE PkgConfig::LIBZIP)

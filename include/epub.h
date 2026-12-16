@@ -6,7 +6,8 @@
 #include <stdbool.h>
 #include <limits.h>
 
-static char temp_epub_dir[PATH_MAX];
+/* defined once in epub.c, so every file of the program shares the same path */
+extern char temp_epub_dir[PATH_MAX];
 
 bool create_epub_temp(char* epub_file);
 

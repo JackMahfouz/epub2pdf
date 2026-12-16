@@ -11,6 +11,8 @@
 #include <errno.h>
 #include <dirent.h>
 
+char temp_epub_dir[PATH_MAX];
+
 static size_t file_size(const char *path) {
     printf("opening %s\n", path);
     int err = 0;
