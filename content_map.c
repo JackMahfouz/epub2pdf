@@ -5,12 +5,14 @@
 #include <content_map.h>
 #include <epub.h>
 #include <dirent.h>
+#include <errno.h>
 #include <search.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define META_DIR "META-INF/"
 
@@ -275,7 +277,64 @@ bool load_content_map(void) {
 
 const char *lookup_content_path(content_type_t type) {
     content_entry_t *entry = find_entry(type);
-    return entry ? entry->path : NULL;
+    /* the hashtable cannot drop a key, a type whose files were all removed is reported as empty here */
+    return (entry && entry->head) ? entry->path : NULL;
+}
+
+const content_item_t *first_content_item(content_type_t type) {
+    content_entry_t *entry = find_entry(type);
+    return entry ? entry->head : NULL;
+}
+
+bool remove_content_item(content_type_t type, content_item_t *item) {
+    content_entry_t *entry = find_entry(type);
+    if (!entry || !item) {
+        return false;
+    }
+
+    content_item_t *prev = NULL;
+    content_item_t *cur = entry->head;
+    while (cur != NULL && cur != item) {
+        prev = cur;
+        cur = cur->next;
+    }
+    if (cur == NULL) {
+        return false;
+    }
+
+    /* the file goes first, if it cannot be deleted the map still matches the disk */
+    if (unlink(item->path) != 0 && errno != ENOENT) {
+        perror("unlink");
+        return false;
+    }
+
+    if (prev) {
+        prev->next = item->next;
+    } else {
+        entry->head = item->next;
+    }
+    if (entry->tail == item) {
+        entry->tail = prev;
+    }
+
+    /* the remaining pieces of a file removed halfway through its chunks are skipped */
+    if (entry->cursor == item) {
+        entry->cursor = item->next;
+        entry->cursor_offset = 0;
+    }
+
+    /* an item holding data is part of the chunk in memory */
+    if (item->data != NULL) {
+        entry->chunk.count--;
+        entry->chunk.bytes -= item->length;
+        if (entry->chunk.first == item) {
+            entry->chunk.first = entry->chunk.count > 0 ? item->next : NULL;
+        }
+    }
+
+    free(item->data);
+    free(item);
+    return true;
 }
 
 bool next_content_chunk(content_type_t type, const content_chunk_t **chunk) {

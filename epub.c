@@ -10,8 +10,10 @@
 #include <string.h>
 #include <errno.h>
 #include <dirent.h>
+#include <stdlib.h>
 
 char temp_epub_dir[PATH_MAX];
+char clean_epub_dir[PATH_MAX];
 
 static size_t file_size(const char *path) {
     printf("opening %s\n", path);
@@ -54,7 +56,7 @@ bool create_epub_temp(char* epub_file) {
     return true;
 }
 
-static int ensure_parent_dirs(const char *full_path) {
+int ensure_parent_dirs(const char *full_path) {
     char tmp[PATH_MAX];
     size_t len = strlen(full_path);
     if (len == 0 || len >= sizeof(tmp)) {
@@ -235,4 +237,73 @@ bool delete_epub_dir(void) {
         return false;
     }
     return remove_tree(temp_epub_dir) == 0;
+}
+
+bool create_clean_dir(void) {
+    if (temp_epub_dir[0] == '\0') {
+        return false;
+    }
+
+    int n = snprintf(clean_epub_dir, sizeof(clean_epub_dir), "%s%s", temp_epub_dir, CLEAN_SUFFIX);
+    if (n < 0 || (size_t)n >= sizeof(clean_epub_dir)) {
+        fprintf(stderr, "clean directory path too long for %s\n", temp_epub_dir);
+        clean_epub_dir[0] = '\0';
+        return false;
+    }
+
+    /* on failure the path is forgotten, delete_clean_dir must never remove a directory we did not create */
+    if (mkdir(clean_epub_dir, S_IRWXU) != 0) {
+        fprintf(stderr, "cannot create directory %s\n", clean_epub_dir);
+        clean_epub_dir[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+bool delete_clean_dir(void) {
+    if (clean_epub_dir[0] == '\0') {
+        return false;
+    }
+    printf("delete_clean %s\n", clean_epub_dir);
+    return remove_tree(clean_epub_dir) == 0;
+}
+
+char *read_epub_file(const char *path, size_t max_size, size_t *size) {
+    FILE *in = fopen(path, "rb");
+    if (!in) {
+        perror("fopen");
+        return NULL;
+    }
+
+    struct stat st;
+    if (fstat(fileno(in), &st) != 0 || !S_ISREG(st.st_mode)) {
+        fprintf(stderr, "not a regular file: %s\n", path);
+        fclose(in);
+        return NULL;
+    }
+    if ((size_t)st.st_size > max_size) {
+        fprintf(stderr, "file too large (%lld bytes, limit %zu): %s\n", (long long)st.st_size, max_size, path);
+        fclose(in);
+        return NULL;
+    }
+
+    size_t len = (size_t)st.st_size;
+    char *data = malloc(len + 1);
+    if (!data) {
+        perror("malloc");
+        fclose(in);
+        return NULL;
+    }
+
+    if (fread(data, 1, len, in) != len) {
+        fprintf(stderr, "failed to read %s\n", path);
+        free(data);
+        fclose(in);
+        return NULL;
+    }
+    fclose(in);
+
+    data[len] = '\0';
+    *size = len;
+    return data;
 }

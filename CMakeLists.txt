@@ -16,6 +16,10 @@ add_executable(epub2pdf
         epub.c
         content_map.c
         include/content_map.h
+        css_map.c
+        include/css_map.h
+        include/render.h
+        render.c
 )
 
 

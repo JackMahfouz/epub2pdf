@@ -5,7 +5,6 @@
 #ifndef EPUB2PDF_CONTENT_MAP_H
 #define EPUB2PDF_CONTENT_MAP_H
 
-#include <stdbool.h>
 #include <stddef.h>
 
 /* a chunk never holds more than this many files, nor more than this many bytes.
@@ -55,7 +54,7 @@ typedef struct {
 bool load_content_map(void);
 
 /* returns the directory holding all the files of this type (their closest common parent),
- * or NULL if the map is not loaded or the epub has no file of this type.
+ * or NULL if the map is not loaded or the epub has no (more) file of this type.
  * the returned string is owned by the map and valid until clear_content_map() */
 const char *lookup_content_path(content_type_t type);
 
@@ -66,6 +65,17 @@ const char *lookup_content_path(content_type_t type);
  * on success *chunk is the new chunk, or NULL once every file of the type has been served.
  * the chunk is owned by the map, it is invalidated by the next call for the same type */
 bool next_content_chunk(content_type_t type, const content_chunk_t **chunk);
+
+/* the first file of this type, the others follow through next, nothing is loaded from disk.
+ * NULL if the map is not loaded or the type has no file left */
+const content_item_t *first_content_item(content_type_t type);
+
+/* deletes the file from the temp directory and removes it from the map, whatever it has in memory
+ * is released. the item must be one of this type, it is invalid after the call. safe to use while
+ * walking a chunk: take item->next before removing, the chunk loses the item and the walk goes on.
+ * if only the first pieces of a file larger than CONTENT_CHUNK_MAX_BYTES were served, the rest is skipped.
+ * returns false, and keeps the file and the item, if the file cannot be deleted */
+bool remove_content_item(content_type_t type, content_item_t *item);
 
 /* releases the chunk currently in memory for this type, the position in the file list is kept */
 void clear_content_chunk(content_type_t type);
