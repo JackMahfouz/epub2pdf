@@ -3,6 +3,11 @@
 //
 #define _GNU_SOURCE /* memmem */
 #include <render.h>
+#include <common/encoding.h>
+#include <common/html_ops.h>
+#include <common/image_ops.h>
+#include <common/macros.h>
+#include <common/string_ops.h>
 #include <content_map.h>
 #include <css_map.h>
 #include <epub.h>
@@ -11,44 +16,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
-#define MAX_ATTRS 32
 #define TOKEN_MAX 128
 #define KEY_MAX 256
-#define BASE64_BLOCK (3 * 1024)
 
-typedef struct {
-    const char *name;
-    size_t name_len;
-    const char *value;          /* NULL when the attribute has no value */
-    size_t value_len;
-} attr_t;
-
-/* a start tag read in place, nothing is copied from the document */
-typedef struct {
-    const char *name;
-    size_t name_len;
-    attr_t attrs[MAX_ATTRS];
-    size_t attr_count;
-    bool self_closing;
-    const char *end;            /* first byte after the '>' */
-} tag_t;
+/* the inline style built for one element is never larger than this: a few hundred bytes is normal,
+ * more means a class list repeated over a big rule, and it would only eat the memory */
+#define SBUF_MAX_BYTES (1024 * 1024)
 
 typedef struct {
     char *data;
     size_t len;
     size_t cap;
 } sbuf_t;
-
-static const struct {
-    const char *ext;
-    const char *mime;
-} image_mimes[] = {
-    {"jpg", "image/jpeg"}, {"jpeg", "image/jpeg"}, {"png", "image/png"},
-    {"gif", "image/gif"}, {"svg", "image/svg+xml"}, {"webp", "image/webp"},
-};
 
 /* constructs copied as they are, up to their closing sequence */
 static const struct {
@@ -58,15 +39,20 @@ static const struct {
     {"<!--", "-->"}, {"<![CDATA[", "]]>"}, {"<?", "?>"}, {"<!", ">"}, {"</", ">"},
 };
 
-/* elements that are never drawn, a style attribute on them is only noise */
-static const char *const non_visual[] = {"head", "title", "meta", "link", "script", "style", "base"};
-
+/* appends n bytes of text and keeps the buffer '\0' terminated. false if the buffer would pass
+ * SBUF_MAX_BYTES or the memory runs out, the buffer is then left as it was */
 static bool sbuf_append(sbuf_t *sb, const char *text, size_t n) {
+    /* len never passes SBUF_MAX_BYTES, so this subtraction cannot wrap and, once it is passed, the
+     * sums below (at most SBUF_MAX_BYTES + 1, and twice that when doubling) cannot wrap either */
+    if (n > SBUF_MAX_BYTES - sb->len) {
+        fprintf(stderr, "inline style over %d bytes, the document is not rendered\n", SBUF_MAX_BYTES);
+        return false;
+    }
+
     if (sb->len + n + 1 > sb->cap) {
         size_t cap = sb->cap ? sb->cap : 128;
         while (cap < sb->len + n + 1) {
-            cap *= 2;// TODO: add memory boundary checking to avoid buffer over
-
+            cap *= 2;
         }
         char *grown = realloc(sb->data, cap);
         if (!grown) {
@@ -81,53 +67,6 @@ static bool sbuf_append(sbuf_t *sb, const char *text, size_t n) {
     sb->len += n;
     sb->data[sb->len] = '\0';
     return true;
-}
-
-// TODO: mover starts_with for strings to a new c file in common/ named string_ops which is private
-static bool starts_with(const char *p, const char *end, const char *prefix) {
-    size_t n = strlen(prefix);
-    return (size_t)(end - p) >= n && memcmp(p, prefix, n) == 0;
-}
-//TODO move is_tag(), find_attrs(), is_stylesheet_link() to a new c file in common/ named html_ops which is private
-static bool is_tag(const tag_t *tag, const char *name) {
-    size_t n = strlen(name);
-    return tag->name_len == n && strncasecmp(tag->name, name, n) == 0;
-}
-
-static const attr_t *find_attr(const tag_t *tag, const char *name) {
-    size_t n = strlen(name);
-    for (size_t i = 0; i < tag->attr_count; i++) {
-        const attr_t *attr = &tag->attrs[i];
-        if (attr->name_len == n && strncasecmp(attr->name, name, n) == 0) {
-            return attr;
-        }
-    }
-    return NULL;
-}
-
-static bool is_stylesheet_link(const tag_t *tag) {
-    const attr_t *rel = find_attr(tag, "rel");
-    if (!is_tag(tag, "link") || !rel || !rel->value) {
-        return false;
-    }
-
-    const size_t n = strlen("stylesheet");
-    for (size_t i = 0; i + n <= rel->value_len; i++) {
-        if (strncasecmp(rel->value + i, "stylesheet", n) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-// TODO: add to html ops, also move the tag_t and its dependacies to html_ops
-static bool is_non_visual(const tag_t *tag) {
-    //TODO: move this "sizeof(non_visual) / sizeof(non_visual[0])" as #define macro for readablity
-    for (size_t i = 0; i < sizeof(non_visual) / sizeof(non_visual[0]); i++) {
-        if (is_tag(tag, non_visual[i])) {
-            return true;
-        }
-    }
-    return false;
 }
 
 /* reads the start tag at p (a '<') in place. false if it is malformed or has more than
@@ -299,188 +238,6 @@ static void put_escaped(FILE *out, const char *text, size_t n, bool from_css) {
     }
     fwrite(text + run, 1, n - run, out);
 }
-//TODO move put_base64() in common/ named encoding, define it as multiline macro, do the same for put_base_64_file
-static void put_base64(const unsigned char *in, size_t n, FILE *out) {
-    static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    for (size_t i = 0; i < n; i += 3) {
-        size_t left = n - i;
-        unsigned v = (unsigned)in[i] << 16;
-        if (left > 1) {
-            v |= (unsigned)in[i + 1] << 8;
-        }
-        if (left > 2) {
-            v |= in[i + 2];
-        }
-
-        char quad[4] = {
-            table[(v >> 18) & 63],
-            table[(v >> 12) & 63],
-            left > 1 ? table[(v >> 6) & 63] : '=',
-            left > 2 ? table[v & 63] : '=',
-        };
-        fwrite(quad, 1, sizeof(quad), out);
-    }
-}
-
-/* streams the file as base64, one block at a time: an image is never held in memory.
- * every block but the last is a multiple of 3 bytes, so the padding only lands at the end */
-static bool put_base64_file(FILE *in, FILE *out) {
-    unsigned char block[BASE64_BLOCK];
-    size_t n;
-
-    while ((n = fread(block, 1, sizeof(block), in)) > 0) {
-        put_base64(block, n, out);
-    }
-    return !ferror(in);
-}
-
-//TODO: move function as macro in the encoding header file
-static int hex_value(char c) {
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-        return c - 'a' + 10;
-    }
-    if (c >= 'A' && c <= 'F') {
-        return c - 'A' + 10;
-    }
-    return -1;
-}
-
-/* removes "." and ".." segments and repeated '/' in place, false if the path climbs above its start */
-static bool normalize_rel(char *path) {
-    char *w = path;
-    const char *r = path;
-
-    while (*r != '\0') {
-        while (*r == '/') {
-            r++;
-        }
-        if (*r == '\0') {
-            break;
-        }
-
-        const char *seg = r;
-        while (*r != '\0' && *r != '/') {
-            r++;
-        }
-        size_t n = (size_t)(r - seg);
-
-        if (n == 1 && seg[0] == '.') {
-            continue;
-        }
-        if (n == 2 && seg[0] == '.' && seg[1] == '.') {
-            if (w == path) {
-                return false;
-            }
-            char *start = w;
-            while (start > path && start[-1] != '/') {
-                start--;
-            }
-            w = (start == path) ? path : start - 1;
-            continue;
-        }
-
-        if (w != path) {
-            *w++ = '/';
-        }
-        memmove(w, seg, n);
-        w += n;
-    }
-
-    *w = '\0';
-    return w != path;
-}
-
-//TODO move to common/ as image_ops -> functions image_mime(), open_image()
-static const char *image_mime(const char *path) {
-    const char *ext = strrchr(path, '.');
-    if (!ext) {
-        return NULL;
-    }
-    ext++;
-
-    for (size_t i = 0; i < sizeof(image_mimes) / sizeof(image_mimes[0]); i++) {
-        if (strcasecmp(ext, image_mimes[i].ext) == 0) {
-            return image_mimes[i].mime;
-        }
-    }
-    return NULL;
-}
-
-/* opens the image the attribute points at, NULL if it is not one we embed: an external or data:
- * uri, an unknown type, a file that is not there, or a path that leaves temp_epub_dir.
- * the reference is relative to the xhtml file (or to the epub root when it starts with '/') */
-static FILE *open_image(const char *src_path, const attr_t *attr, const char **mime) {
-    size_t root_len = strlen(temp_epub_dir);
-    if (root_len == 0) {
-        return NULL;
-    }
-
-    char ref[PATH_MAX];
-    size_t n = 0;
-    for (size_t i = 0; i < attr->value_len; i++) {
-        char c = attr->value[i];
-        if (c == '?' || c == '#') {
-            break;
-        }
-        if (c == '%' && i + 2 < attr->value_len && hex_value(attr->value[i + 1]) >= 0 &&
-            hex_value(attr->value[i + 2]) >= 0) {
-            c = (char)(hex_value(attr->value[i + 1]) * 16 + hex_value(attr->value[i + 2]));
-            i += 2;
-        }
-        if (c == '\0' || n + 1 >= sizeof(ref)) {
-            return NULL;
-        }
-        ref[n++] = c;
-    }
-    ref[n] = '\0';
-
-    /* "http:", "data:"... the scheme ends before any '/', and "//host/..." is external too */
-    if (n == 0 || ref[strcspn(ref, ":/")] == ':' || (ref[0] == '/' && ref[1] == '/')) {
-        return NULL;
-    }
-
-    char rel[PATH_MAX];
-    if (ref[0] == '/') {
-        snprintf(rel, sizeof(rel), "%s", ref + 1);
-    } else {
-        if (strncmp(src_path, temp_epub_dir, root_len) != 0 || src_path[root_len] != '/') {
-            return NULL;
-        }
-        const char *src_rel = src_path + root_len + 1;
-        const char *slash = strrchr(src_rel, '/');
-        int w = snprintf(rel, sizeof(rel), "%.*s%s%s", slash ? (int)(slash - src_rel) : 0, src_rel, slash ? "/" : "", ref);
-        if (w < 0 || (size_t)w >= sizeof(rel)) {
-            return NULL;
-        }
-    }
-
-    char full[PATH_MAX];
-    if (!normalize_rel(rel)) {
-        fprintf(stderr, "image outside of the epub, left as it is: %.*s\n", (int)attr->value_len, attr->value);
-        return NULL;
-    }
-    int w = snprintf(full, sizeof(full), "%s/%s", temp_epub_dir, rel);
-    if (w < 0 || (size_t)w >= sizeof(full)) {
-        return NULL;
-    }
-
-    *mime = image_mime(full);
-    if (!*mime) {
-        return NULL;
-    }
-
-    struct stat st;
-    if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
-        fprintf(stderr, "image not found, left as it is: %s\n", full);
-        return NULL;
-    }
-    return fopen(full, "rb");
-}
-
 /* writes the start tag with its style merged and its image embedded.
  * false only on a failure that makes the whole output unusable */
 static bool emit_start_tag(const tag_t *tag, const char *src_path, FILE *out) {
@@ -528,7 +285,7 @@ static bool emit_start_tag(const tag_t *tag, const char *src_path, FILE *out) {
         fputs("=\"", out);
         if (attr == ref && img) {
             fprintf(out, "data:%s;base64,", mime);
-            ok = put_base64_file(img, out) && ok;
+            PUT_BASE64_FILE(img, out, ok);
             fclose(img);
             img = NULL;
         } else {
@@ -595,7 +352,7 @@ static bool render_buffer(const char *html, size_t len, const char *src_path, FI
         p = lt;
 
         bool verbatim = false;
-        for (size_t i = 0; i < sizeof(verbatim_spans) / sizeof(verbatim_spans[0]); i++) {
+        for (size_t i = 0; i < ARRAY_LEN(verbatim_spans); i++) {
             if (!starts_with(p, end, verbatim_spans[i].open)) {
                 continue;
             }
@@ -685,13 +442,30 @@ bool render_xhtml(const char *xhtml_path, const char *out_path) {
     return ok;
 }
 
-//IMPORTANT: css loaded in memory must be always warm in process memory until the rendering finishes
+/* css files whose rules the css map holds right now, only load_all_css sets it, render_epub resets it */
+static size_t warm_css_files;
+
+static size_t count_css_files(void) {
+    size_t count = 0;
+    for (const content_item_t *item = first_content_item(CONTENT_CSS); item != NULL; item = item->next) {
+        count++;
+    }
+    return count;
+}
+
+/* IMPORTANT: css loaded in memory must be always warm in process memory until the rendering finishes
+ * every stylesheet is mapped here, once, before the first xhtml file is rendered, and the map is only
+ * cleared by render_epub after the last one. the rules are heap memory of the process, so rendering
+ * never reads a css file again and no document can be rendered while a stylesheet is missing from the
+ * map. render_all_xhtml checks this (warm_css_files) and refuses to start if it does not hold */
 static bool load_all_css(void) {
+    warm_css_files = 0;
     for (const content_item_t *item = first_content_item(CONTENT_CSS); item != NULL; item = item->next) {
         printf("mapping css %s\n", item->path);
         if (!load_css_map(item->path)) {
             return false;
         }
+        warm_css_files++;
     }
     return true;
 }
@@ -715,6 +489,11 @@ static bool render_item(const content_item_t *item) {
 }
 
 static bool render_all_xhtml(void) {
+    if (warm_css_files != count_css_files()) {
+        fprintf(stderr, "the css files are not all mapped, refusing to render unstyled documents\n");
+        return false;
+    }
+
     const content_chunk_t *chunk = NULL;
 
     for (;;) {
@@ -754,7 +533,9 @@ bool render_epub(void) {
         delete_clean_dir();
     }
 
+    /* the only place the css map is cleared: the rendering is over, whether it worked or not */
     clear_css_map();
+    warm_css_files = 0;
     clear_content_map();
     return ok;
 }

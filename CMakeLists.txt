@@ -20,6 +20,14 @@ add_executable(epub2pdf
         include/css_map.h
         include/render.h
         render.c
+        common/macros.h
+        common/string_ops.c
+        common/string_ops.h
+        common/html_ops.c
+        common/html_ops.h
+        common/image_ops.c
+        common/image_ops.h
+        common/encoding.h
 )
 
 
