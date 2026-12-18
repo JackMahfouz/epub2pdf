@@ -21,6 +21,8 @@ add_executable(epub2pdf
         include/render.h
         render.c
         common/macros.h
+        common/memory_ops.c
+        common/memory_ops.h
         common/string_ops.c
         common/string_ops.h
         common/html_ops.c
@@ -28,6 +30,8 @@ add_executable(epub2pdf
         common/image_ops.c
         common/image_ops.h
         common/encoding.h
+        include/pdf.h
+        pdf.c
 )
 
 
