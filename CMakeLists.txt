@@ -9,6 +9,7 @@ include_directories(
 )
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBZIP REQUIRED IMPORTED_TARGET libzip)
+find_package(Threads REQUIRED)
 
 add_executable(epub2pdf
         include/epub.h
@@ -21,6 +22,10 @@ add_executable(epub2pdf
         include/render.h
         render.c
         common/macros.h
+        common/css_ops.c
+        common/css_ops.h
+        common/text_ops.c
+        common/text_ops.h
         common/memory_ops.c
         common/memory_ops.h
         common/string_ops.c
@@ -32,7 +37,12 @@ add_executable(epub2pdf
         common/encoding.h
         include/pdf.h
         pdf.c
+        include/draw_ops.h
+        include/ops_queue.h
+        ops_queue.c
+        include/convert.h
+        convert.c
 )
 
 
-target_link_libraries(epub2pdf PRIVATE PkgConfig::LIBZIP)
+target_link_libraries(epub2pdf PRIVATE PkgConfig::LIBZIP Threads::Threads)

@@ -48,6 +48,8 @@ typedef struct {
 
 /* walks the extracted epub temp directory (temp_epub_dir, see epub.h) and maps every known
  * content type to the directory holding its files, a previously loaded map is cleared first.
+ * the files of a type are chained, and so served by the chunks, in the natural order of their paths:
+ * the numbers in the names are compared as numbers, "ch2.xhtml" comes before "ch10.xhtml".
  * temp_epub_dir must be set by create_epub_temp() before: if it is empty this panics, it
  * prints the reason, clears the map and exits the program with EXIT_FAILURE.
  * returns false, with nothing loaded, if the directory cannot be mapped */

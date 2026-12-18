@@ -3,6 +3,7 @@
 //
 #define _GNU_SOURCE /* hcreate_r and friends, see content_table */
 #include <content_map.h>
+#include <common/string_ops.h>
 #include <epub.h>
 #include <dirent.h>
 #include <errno.h>
@@ -238,6 +239,49 @@ static void release_chunk(content_entry_t *entry) {
     memset(&entry->chunk, 0, sizeof(entry->chunk));
 }
 
+static int compare_items(const void *a, const void *b) {
+    const content_item_t *x = *(const content_item_t *const *)a;
+    const content_item_t *y = *(const content_item_t *const *)b;
+    return natural_compare(x->path, y->path);
+}
+
+/* the scan meets the files in the order the file system lists them, which means nothing: the files of
+ * the type are chained in the natural order of their paths instead, so they are served (and rendered)
+ * in a stable order, and "ch2" comes before "ch10". nothing is served yet, so the cursor starts over */
+static bool sort_entry(content_entry_t *entry) {
+    size_t count = 0;
+    for (content_item_t *item = entry->head; item != NULL; item = item->next) {
+        count++;
+    }
+    if (count < 2) {
+        return true;
+    }
+
+    content_item_t **items = malloc(count * sizeof(*items));
+    if (!items) {
+        perror("malloc");
+        return false;
+    }
+    size_t i = 0;
+    for (content_item_t *item = entry->head; item != NULL; item = item->next) {
+        items[i++] = item;
+    }
+
+    qsort(items, count, sizeof(*items), compare_items);
+
+    for (i = 0; i + 1 < count; i++) {
+        items[i]->next = items[i + 1];
+    }
+    items[count - 1]->next = NULL;
+    entry->head = items[0];
+    entry->tail = items[count - 1];
+    entry->cursor = items[0];
+    entry->cursor_offset = 0;
+
+    free(items);
+    return true;
+}
+
 bool load_content_map(void) {
     if (temp_epub_dir[0] == '\0') {
         panic("temp_epub_dir is empty, create_epub_temp must run before the content map is loaded");
@@ -250,6 +294,13 @@ bool load_content_map(void) {
     if (scan_tree(temp_epub_dir, strlen(temp_epub_dir)) != 0) {
         clear_content_map();
         return false;
+    }
+
+    for (int t = 0; t < CONTENT_TYPE_COUNT; t++) {
+        if (!sort_entry(&entries[t])) {
+            clear_content_map();
+            return false;
+        }
     }
 
     if (hcreate_r(CONTENT_TYPE_COUNT * 2, &content_table) == 0) {
