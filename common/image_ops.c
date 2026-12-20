@@ -78,10 +78,10 @@ const char *image_mime(const char *path) {
     return NULL;
 }
 
-FILE *open_image(const char *src_path, const attr_t *attr, const char **mime) {
+bool resolve_image(const char *src_path, const attr_t *attr, char *path, size_t cap, const char **mime) {
     size_t root_len = strlen(temp_epub_dir);
     if (root_len == 0) {
-        return NULL;
+        return false;
     }
 
     char ref[PATH_MAX];
@@ -97,7 +97,7 @@ FILE *open_image(const char *src_path, const attr_t *attr, const char **mime) {
             i += 2;
         }
         if (c == '\0' || n + 1 >= sizeof(ref)) {
-            return NULL;
+            return false;
         }
         ref[n++] = c;
     }
@@ -105,7 +105,7 @@ FILE *open_image(const char *src_path, const attr_t *attr, const char **mime) {
 
     /* "http:", "data:"... the scheme ends before any '/', and "//host/..." is external too */
     if (n == 0 || ref[strcspn(ref, ":/")] == ':' || (ref[0] == '/' && ref[1] == '/')) {
-        return NULL;
+        return false;
     }
 
     char rel[PATH_MAX];
@@ -113,35 +113,47 @@ FILE *open_image(const char *src_path, const attr_t *attr, const char **mime) {
         snprintf(rel, sizeof(rel), "%s", ref + 1);
     } else {
         if (strncmp(src_path, temp_epub_dir, root_len) != 0 || src_path[root_len] != '/') {
-            return NULL;
+            return false;
         }
         const char *src_rel = src_path + root_len + 1;
         const char *slash = strrchr(src_rel, '/');
         int w = snprintf(rel, sizeof(rel), "%.*s%s%s", slash ? (int)(slash - src_rel) : 0, src_rel, slash ? "/" : "", ref);
         if (w < 0 || (size_t)w >= sizeof(rel)) {
-            return NULL;
+            return false;
         }
     }
 
     char full[PATH_MAX];
     if (!normalize_rel(rel)) {
         fprintf(stderr, "image outside of the epub, left as it is: %.*s\n", (int)attr->value_len, attr->value);
-        return NULL;
+        return false;
     }
     int w = snprintf(full, sizeof(full), "%s/%s", temp_epub_dir, rel);
     if (w < 0 || (size_t)w >= sizeof(full)) {
-        return NULL;
+        return false;
     }
 
     *mime = image_mime(full);
     if (!*mime) {
-        return NULL;
+        return false;
     }
 
     struct stat st;
     if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
         fprintf(stderr, "image not found, left as it is: %s\n", full);
+        return false;
+    }
+    if (strlen(full) >= cap) {
+        return false;
+    }
+    memcpy(path, full, strlen(full) + 1);
+    return true;
+}
+
+FILE *open_image(const char *src_path, const attr_t *attr, const char **mime) {
+    char path[PATH_MAX];
+    if (!resolve_image(src_path, attr, path, sizeof(path), mime)) {
         return NULL;
     }
-    return fopen(full, "rb");
+    return fopen(path, "rb");
 }

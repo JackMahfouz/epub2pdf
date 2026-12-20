@@ -1,27 +1,23 @@
 //
 // Created by jackisaac on 12/18/26.
 //
-// the rendered files are read as a stream, block by block, and go through three small stages:
-//   scan_*   a state machine that tells the markup from the text, byte by byte, so a tag or an utf-8
-//            character cut by the end of a block is simply continued by the next one
-//   word_*   the text is cut in words and the words are put on lines of the width of the page
-//   pdf_*    the lines are written to the content stream of the page, and the pages to the file
+// the consumer of the ops queue: render sends what to draw (draw_ops.h), this file decides how and writes the pdf.
+//   handle_op   one op after the other from the queue, the other thread produces them while this one writes
+//   word_*      the text is cut in words and the words are put on lines of the width of the page
+//   pdf_*       the lines are written to the content stream of the page, and the pages to the file
 // nothing keeps more than one page in memory, whatever the size of the book
 //
 
 #include <pdf.h>
-#include <common/encoding.h>
-#include <common/html_ops.h>
 #include <common/macros.h>
 #include <common/memory_ops.h>
-#include <epub.h>
-#include <ctype.h>
-#include <dirent.h>
+#include <draw_ops.h>
+#include <limits.h>
+#include <stdalign.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 /* A4 in points, the text is kept inside the margin */
@@ -30,16 +26,15 @@
 #define MARGIN 56
 #define TEXT_WIDTH (PAGE_WIDTH - 2 * MARGIN)
 
-#define BODY_SIZE 11
+/* the sizes a style can ask for, anything else is brought back in. the line width is computed from the size */
+#define SIZE_MIN 4
+#define SIZE_MAX_PT 72
 
 /* the content stream of a page is built in memory, its length has to be written before it */
 #define PAGE_BUF_BYTES (64 * 1024)
 
-#define TAG_NAME_MAX 32
-#define ENTITY_MAX 12
 #define WORD_MAX 256
 #define LINE_BYTES 512
-#define DIR_DEPTH_MAX 32
 
 static_assert(LINE_BYTES > WORD_MAX, "a word must always fit on an empty line");
 
@@ -95,9 +90,6 @@ static const unsigned short widths[2][224] = {
 
 static_assert(ARRAY_LEN(widths[0]) == 256 - 32, "the widths are those of the codes 32 to 255");
 
-/* sizes of the headings h1 to h6, they are written in bold */
-static const int heading_sizes[] = {20, 17, 15, 13, 12, 11};
-
 /* characters outside of Latin-1 that WinAnsiEncoding has, unicode code point and code */
 static const struct {
     unsigned cp;
@@ -108,41 +100,6 @@ static const struct {
     {0x2019, 0x92}, {0x201C, 0x93}, {0x201D, 0x94}, {0x2022, 0x95}, {0x2013, 0x96}, {0x2014, 0x97}, {0x02DC, 0x98},
     {0x2122, 0x99}, {0x0161, 0x9A}, {0x203A, 0x9B}, {0x0153, 0x9C}, {0x017E, 0x9E}, {0x0178, 0x9F},
 };
-
-/* the named entities worth knowing, the xml ones and the ones a typical ebook uses. every character can also be
- * written in utf-8 or as a numeric reference, those are always understood */
-static const struct {
-    const char *name;
-    unsigned cp;
-} entities[] = {
-    {"amp", '&'}, {"lt", '<'}, {"gt", '>'}, {"quot", '"'}, {"apos", '\''}, {"nbsp", 0xA0}, {"shy", 0xAD},
-    {"ndash", 0x2013}, {"mdash", 0x2014}, {"lsquo", 0x2018}, {"rsquo", 0x2019}, {"ldquo", 0x201C},
-    {"rdquo", 0x201D}, {"hellip", 0x2026}, {"bull", 0x2022}, {"middot", 0xB7}, {"copy", 0xA9}, {"reg", 0xAE},
-    {"trade", 0x2122}, {"laquo", 0xAB}, {"raquo", 0xBB}, {"deg", 0xB0}, {"times", 0xD7}, {"euro", 0x20AC},
-    {"pound", 0xA3}, {"ensp", 0x2002}, {"emsp", 0x2003}, {"thinsp", 0x2009},
-};
-
-typedef enum {
-    BLOCK_NONE,     /* inline element, the text goes on */
-    BLOCK_LINE,     /* the text goes on a new line */
-    BLOCK_PARA,     /* a new line, and some space around */
-    BLOCK_CELL      /* a table cell, the text goes on next to the previous one */
-} block_t;
-
-static const struct {
-    const char *name;
-    block_t kind;
-} blocks[] = {
-    {"p", BLOCK_PARA}, {"blockquote", BLOCK_PARA}, {"ul", BLOCK_PARA}, {"ol", BLOCK_PARA}, {"dl", BLOCK_PARA},
-    {"table", BLOCK_PARA}, {"pre", BLOCK_PARA}, {"figure", BLOCK_PARA}, {"hr", BLOCK_PARA},
-    {"br", BLOCK_LINE}, {"div", BLOCK_LINE}, {"li", BLOCK_LINE}, {"tr", BLOCK_LINE}, {"dt", BLOCK_LINE},
-    {"dd", BLOCK_LINE}, {"section", BLOCK_LINE}, {"article", BLOCK_LINE}, {"aside", BLOCK_LINE},
-    {"header", BLOCK_LINE}, {"footer", BLOCK_LINE}, {"nav", BLOCK_LINE}, {"main", BLOCK_LINE},
-    {"body", BLOCK_LINE}, {"html", BLOCK_LINE}, {"address", BLOCK_LINE}, {"caption", BLOCK_LINE},
-    {"figcaption", BLOCK_LINE}, {"form", BLOCK_LINE}, {"fieldset", BLOCK_LINE},
-    {"td", BLOCK_CELL}, {"th", BLOCK_CELL},
-};
-
 
 /* the pdf being written */
 typedef struct {
@@ -158,39 +115,11 @@ typedef struct {
     char page[PAGE_BUF_BYTES];
 } pdf_t;
 
-typedef enum {
-    ST_TEXT,        /* between the tags */
-    ST_ENTITY,      /* after a '&' */
-    ST_LT,          /* after a '<', the next byte tells what comes */
-    ST_TAG_NAME,    /* reading the name of a tag */
-    ST_TAG,         /* inside a tag, its attributes are not needed */
-    ST_QUOTE,       /* inside the value of an attribute, it can hold a '>' or a whole base64 image */
-    ST_BANG,        /* after "<!", a comment or a declaration */
-    ST_DECL,        /* a declaration or "<?xml ?>", up to the '>' */
-    ST_COMMENT      /* a comment, up to the "-->" */
-} scan_state_t;
-
-/* the reading of one document, and the line being built from its text */
+/* the layout of one document: the line being built from its text, and the style it is drawn in */
 typedef struct {
     pdf_t *pdf;
-    scan_state_t state;
 
-    char name[TAG_NAME_MAX];    /* lower case name of the tag being read */
-    size_t name_len;
-    bool closing;               /* </name> */
-    bool slash;                 /* the tag ends with "/>" */
-    char quote;
-    int dashes;
-    char skip[TAG_NAME_MAX];    /* element whose content is not drawn (head, script, ...), empty if none */
-
-    char entity[ENTITY_MAX];
-    size_t entity_len;
-
-    unsigned cp;                /* utf-8 character being decoded */
-    unsigned cp_min;            /* the smallest value its length can stand for, a smaller one is not valid */
-    int cp_left;                /* continuation bytes it still needs */
-
-    int pre_depth;              /* inside <pre>, the white space is kept */
+    bool pre;                   /* the white space of the text counts */
     int font;
     int size;
 
@@ -201,7 +130,7 @@ typedef struct {
     size_t line_len;
     int line_w;
     bool gap;                   /* leave some space before the next line */
-} scan_t;
+} layout_t;
 
 /* pdf output */
 
@@ -324,13 +253,13 @@ static int glyph_width(int font, unsigned char code) {
 }
 
 /* the width of a line in thousandths of the current font size */
-static int max_line_width(const scan_t *s) {
+static int max_line_width(const layout_t *s) {
     return TEXT_WIDTH * 1000 / s->size;
 }
 
 /* writes the line to the page as one text object, a line that does not fit under the previous one
  * (or in what is left of the page buffer) opens a new page */
-static void line_flush(scan_t *s) {
+static void line_flush(layout_t *s) {
     if (s->line_len == 0) {
         return;
     }
@@ -371,7 +300,7 @@ static void line_flush(scan_t *s) {
 }
 
 /* puts the word on the line, on a new one if it does not fit */
-static void word_end(scan_t *s) {
+static void word_end(layout_t *s) {
     if (s->word_len == 0) {
         return;
     }
@@ -391,7 +320,7 @@ static void word_end(scan_t *s) {
     s->word_w = 0;
 }
 
-static void word_put(scan_t *s, unsigned char code) {
+static void word_put(layout_t *s, unsigned char code) {
     const int w = glyph_width(s->font, code);
     if (s->word_len == WORD_MAX || s->word_w + w > max_line_width(s)) {
         /* a word longer than a line (an address, text without spaces) is cut where the line ends */
@@ -403,7 +332,7 @@ static void word_put(scan_t *s, unsigned char code) {
 }
 
 /* the end of a block: the line is complete, a paragraph also leaves some space before the next one */
-static void block_break(scan_t *s, bool paragraph) {
+static void block_break(layout_t *s, bool paragraph) {
     word_end(s);
     line_flush(s);
     if (paragraph) {
@@ -425,8 +354,8 @@ static unsigned char winansi(unsigned cp) {
     return '?';
 }
 
-static void put_space(scan_t *s, unsigned c) {
-    if (s->pre_depth == 0) {
+static void put_space(layout_t *s, unsigned c) {
+    if (!s->pre) {
         word_end(s);
     } else if (c == '\n') {
         block_break(s, false);
@@ -440,11 +369,7 @@ static void put_space(scan_t *s, unsigned c) {
 }
 
 /* one character of the text of the document */
-static void put_cp(scan_t *s, unsigned cp) {
-    if (s->skip[0] != '\0') {
-        /* inside of head, script, style: the text is not drawn */
-        return;
-    }
+static void put_cp(layout_t *s, unsigned cp) {
     if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f') {
         put_space(s, cp);
     } else if (cp >= 0x2002 && cp <= 0x200A) {
@@ -457,453 +382,125 @@ static void put_cp(scan_t *s, unsigned cp) {
     }
 }
 
-/* an utf-8 sequence cut short by a tag or an entity is a broken character */
-static void utf8_break(scan_t *s) {
-    if (s->cp_left > 0) {
-        s->cp_left = 0;
-        put_cp(s, '?');
-    }
-}
+/* the ops */
 
-static void utf8_byte(scan_t *s, unsigned char c) {
-    if (s->cp_left > 0) {
-        if ((c & 0xC0) == 0x80) {
-            s->cp = (s->cp << 6) | (c & 0x3F);
-            if (--s->cp_left == 0) {
-                put_cp(s, s->cp >= s->cp_min ? s->cp : '?');
-            }
-            return;
-        }
-        utf8_break(s);
-    }
-    if (c < 0x80) {
-        put_cp(s, c);
-    } else if ((c & 0xE0) == 0xC0) {
-        s->cp = c & 0x1F;
-        s->cp_min = 0x80;
-        s->cp_left = 1;
-    } else if ((c & 0xF0) == 0xE0) {
-        s->cp = c & 0x0F;
-        s->cp_min = 0x800;
-        s->cp_left = 2;
-    } else if ((c & 0xF8) == 0xF0) {
-        s->cp = c & 0x07;
-        s->cp_min = 0x10000;
-        s->cp_left = 3;
-    } else {
-        put_cp(s, '?');
-    }
-}
-
-/* the character of the entity read so far (what is between the '&' and the ';'), '?' if it is unknown */
-static unsigned entity_cp(const scan_t *s) {
-    char text[ENTITY_MAX + 1];
-    memcpy(text, s->entity, s->entity_len);
-    text[s->entity_len] = '\0';
-
-    if (text[0] == '#') {
-        const char *p = text + 1;
-        int base = 10;
-        if (*p == 'x' || *p == 'X') {
-            base = 16;
-            p++;
-        }
-        if (*p == '\0') {
-            return '?';
-        }
-        unsigned long value = 0;
-        for (; *p != '\0'; p++) {
-            const int digit = HEX_VALUE(*p);
-            if (digit < 0 || digit >= base) {
-                return '?';
-            }
-            value = value * (unsigned long)base + (unsigned long)digit;
-            if (value > 0x10FFFF) {
-                return '?';
-            }
-        }
-        return (unsigned)value;
-    }
-
-    for (size_t i = 0; i < ARRAY_LEN(entities); i++) {
-        if (strcmp(text, entities[i].name) == 0) {
-            return entities[i].cp;
-        }
-    }
-    return '?';
-}
-
-/* what followed a '&' was not an entity, so all of it is text */
-static void entity_replay(scan_t *s) {
-    put_cp(s, '&');
-    for (size_t i = 0; i < s->entity_len; i++) {
-        put_cp(s, (unsigned char)s->entity[i]);
-    }
-    s->entity_len = 0;
-}
-
-/* tags */
-
-static block_t block_kind(const char *name) {
-    for (size_t i = 0; i < ARRAY_LEN(blocks); i++) {
-        if (strcmp(name, blocks[i].name) == 0) {
-            return blocks[i].kind;
-        }
-    }
-    return BLOCK_NONE;
-}
-
-/* a complete tag has been read: s->name, closing and self_closing describe it */
-static void tag_event(scan_t *s, bool self_closing) {
-    if (s->name_len == 0) {
-        return;
-    }
-
-    if (s->skip[0] != '\0') {
-        if (s->closing && strcmp(s->name, s->skip) == 0) {
-            s->skip[0] = '\0';
-        }
-        return;
-    }
-
-    const tag_t tag = {.name = s->name, .name_len = s->name_len};
-    if (is_non_visual(&tag)) {
-        /* head, title, script and style hold their content, meta, link and base have none */
-        if (!s->closing && !self_closing && !is_tag(&tag, "meta") && !is_tag(&tag, "link") &&
-            !is_tag(&tag, "base")) {
-            memcpy(s->skip, s->name, s->name_len + 1);
-        }
-        return;
-    }
-
-    if (s->name[0] == 'h' && s->name[1] >= '1' && s->name[1] <= '6' && s->name[2] == '\0') {
-        block_break(s, true);
-        const bool open = !s->closing && !self_closing;
-        s->size = open ? heading_sizes[s->name[1] - '1'] : BODY_SIZE;
-        s->font = open ? FONT_BOLD : FONT_REGULAR;
-        return;
-    }
-
-    switch (block_kind(s->name)) {
-    case BLOCK_PARA:
-        block_break(s, true);
-        break;
-    case BLOCK_LINE:
-        block_break(s, false);
-        break;
-    case BLOCK_CELL:
-        word_end(s);
-        break;
-    case BLOCK_NONE:
-        break;
-    }
-
-    if (strcmp(s->name, "pre") == 0 && !self_closing) {
-        s->pre_depth += s->closing ? (s->pre_depth > 0 ? -1 : 0) : 1;
-    }
-}
-
-/* the scanner */
-
-static void scan_start(scan_t *s, pdf_t *pdf) {
+static void layout_start(layout_t *s, pdf_t *pdf) {
     memset(s, 0, sizeof(*s));
     s->pdf = pdf;
-    s->state = ST_TEXT;
     s->font = FONT_REGULAR;
-    s->size = BODY_SIZE;
+    s->size = OPS_BODY_SIZE_PT;
 }
 
-static void scan_byte(scan_t *s, unsigned char c) {
-    switch (s->state) {
-    case ST_TEXT:
-        if (c == '<') {
-            utf8_break(s);
-            s->state = ST_LT;
-        } else if (c == '&') {
-            utf8_break(s);
-            s->entity_len = 0;
-            s->state = ST_ENTITY;
-        } else {
-            utf8_byte(s, c);
-        }
-        break;
+/* a line is drawn in a single style, so a new style ends the line in progress */
+static void set_style(layout_t *s, const op_style_t *style) {
+    word_end(s);
+    line_flush(s);
+    s->font = style->bold ? FONT_BOLD : FONT_REGULAR;
+    s->size = style->size_pt < SIZE_MIN ? SIZE_MIN : style->size_pt > SIZE_MAX_PT ? SIZE_MAX_PT : style->size_pt;
+}
 
-    case ST_ENTITY:
-        if (c == ';') {
-            put_cp(s, entity_cp(s));
-            s->state = ST_TEXT;
-        } else if ((isalnum(c) || (c == '#' && s->entity_len == 0)) && s->entity_len < ENTITY_MAX) {
-            s->entity[s->entity_len++] = (char)c;
-        } else {
-            entity_replay(s);
-            s->state = ST_TEXT;
-            scan_byte(s, c);
-        }
-        break;
+static bool protocol_error(const char *what, uint32_t type) {
+    fprintf(stderr, "bad stream of ops: %s (op %u)\n", what, type);
+    return false;
+}
 
-    case ST_LT:
-        s->name_len = 0;
-        s->name[0] = '\0';
-        s->closing = false;
-        s->slash = false;
-        if (c == '/') {
-            s->closing = true;
-            s->state = ST_TAG_NAME;
-        } else if (isalpha(c)) {
-            s->state = ST_TAG_NAME;
-            scan_byte(s, c);
-        } else if (c == '!') {
-            s->dashes = 0;
-            s->state = ST_BANG;
-        } else if (c == '?') {
-            s->state = ST_DECL;
-        } else {
-            /* a '<' that opens no tag is text */
-            put_cp(s, '<');
-            s->state = ST_TEXT;
-            scan_byte(s, c);
-        }
-        break;
+/* does what the op says. in_doc tells if a document is open, *done is set by the end of the stream.
+ * false if the op is not valid where it is: the stream is broken */
+static bool handle_op(layout_t *s, bool *in_doc, bool *done, uint32_t type, const unsigned char *payload,
+                      size_t len) {
+    if (type != OP_DOC_BEGIN && type != OP_END && !*in_doc) {
+        return protocol_error("an op outside of a document", type);
+    }
 
-    case ST_TAG_NAME:
-        if (isalnum(c) || c == ':' || c == '-' || c == '_' || c == '.') {
-            if (s->name_len < TAG_NAME_MAX - 1) {
-                s->name[s->name_len++] = (char)tolower(c);
-                s->name[s->name_len] = '\0';
-            }
-        } else {
-            s->state = ST_TAG;
-            scan_byte(s, c);
+    switch (type) {
+    case OP_DOC_BEGIN:
+        if (*in_doc || len == 0 || payload[len - 1] != '\0') {
+            return protocol_error("a document begins inside of another, or its path is not a string", type);
         }
-        break;
+        printf("writing %s\n", (const char *)payload);
+        layout_start(s, s->pdf);
+        *in_doc = true;
+        return true;
 
-    case ST_TAG:
-        if (c == '>') {
-            s->state = ST_TEXT;
-            tag_event(s, s->slash);
-        } else if (c == '"' || c == '\'') {
-            s->quote = (char)c;
-            s->slash = false;
-            s->state = ST_QUOTE;
-        } else if (c == '/') {
-            s->slash = true;
-        } else if (!isspace(c)) {
-            s->slash = false;
+    case OP_DOC_END:
+        if (len != 0) {
+            return protocol_error("the end of a document has a payload", type);
         }
-        break;
+        block_break(s, false);
+        page_end(s->pdf);
+        *in_doc = false;
+        return true;
 
-    case ST_QUOTE:
-        if (c == (unsigned char)s->quote) {
-            s->state = ST_TAG;
+    case OP_BLOCK:
+        if (len != 1) {
+            return protocol_error("a block has not one byte of payload", type);
         }
-        break;
+        switch (payload[0]) {
+        case BLOCK_LINE:
+            block_break(s, false);
+            return true;
+        case BLOCK_PARA:
+            block_break(s, true);
+            return true;
+        case BLOCK_CELL:
+            word_end(s);
+            return true;
+        default:
+            return protocol_error("unknown kind of block", type);
+        }
 
-    case ST_BANG:
-        if (c == '-') {
-            if (++s->dashes == 2) {
-                s->dashes = 0;
-                s->state = ST_COMMENT;
-            }
-        } else {
-            s->state = c == '>' ? ST_TEXT : ST_DECL;
+    case OP_STYLE: {
+        if (len != sizeof(op_style_t)) {
+            return protocol_error("a style of the wrong size", type);
         }
-        break;
+        op_style_t style;
+        memcpy(&style, payload, sizeof(style));
+        set_style(s, &style);
+        return true;
+    }
 
-    case ST_DECL:
-        if (c == '>') {
-            s->state = ST_TEXT;
+    case OP_PRE:
+        if (len != 1) {
+            return protocol_error("a pre mode has not one byte of payload", type);
         }
-        break;
+        word_end(s);
+        s->pre = payload[0] != 0;
+        return true;
 
-    case ST_COMMENT:
-        if (c == '-') {
-            if (s->dashes < 2) {
-                s->dashes++;
-            }
-        } else {
-            if (c == '>' && s->dashes >= 2) {
-                s->state = ST_TEXT;
-            }
-            s->dashes = 0;
+    case OP_TEXT:
+        if (len % sizeof(uint32_t) != 0) {
+            return protocol_error("a text that is not made of code points", type);
         }
-        break;
+        for (size_t i = 0; i < len; i += sizeof(uint32_t)) {
+            uint32_t cp;
+            memcpy(&cp, payload + i, sizeof(cp));
+            put_cp(s, cp);
+        }
+        return true;
+
+    case OP_IMAGE:
+        /* the images are not drawn yet, render checked them and left it to us to use them */
+        if (len < sizeof(op_image_t) + 1) {
+            return protocol_error("an image without a path", type);
+        }
+        return true;
+
+    case OP_END:
+        if (*in_doc || len != 0) {
+            return protocol_error("the stream ends inside of a document", type);
+        }
+        *done = true;
+        return true;
+
+    default:
+        return protocol_error("unknown op", type);
     }
 }
 
-static void scan_bytes(scan_t *s, const unsigned char *data, size_t n) {
-    for (size_t i = 0; i < n && s->pdf->ok; i++) {
-        scan_byte(s, data[i]);
-    }
-}
-
-/* the document is over: whatever is pending is written, and the next document starts on a new page */
-static void scan_finish(scan_t *s) {
-    if (s->state == ST_ENTITY) {
-        entity_replay(s);
-    }
-    utf8_break(s);
-    block_break(s, false);
-    page_end(s->pdf);
-}
-
-/* the rendered files */
-
-/* reads the file as a stream and writes its text to the pdf */
-static bool convert_file(pdf_t *pdf, scan_t *scan, const char *path) {
-    FILE *in = fopen(path, "rb");
-    if (!in) {
-        perror(path);
-        return false;
-    }
-
-    printf("writing %s\n", path);
-    scan_start(scan, pdf);
-
-    unsigned char block[PDF_READ_BLOCK];
-    size_t n;
-    while (pdf->ok && (n = fread(block, 1, sizeof(block), in)) > 0) {
-        scan_bytes(scan, block, n);
-    }
-    const bool read_ok = !ferror(in);
-    fclose(in);
-    if (!read_ok) {
-        fprintf(stderr, "cannot read %s\n", path);
-        return false;
-    }
-
-    scan_finish(scan);
-    return pdf->ok;
-}
-
-typedef struct {
-    char **paths;
-    size_t count;
-    size_t cap;
-} file_list_t;
-
-static bool list_add(file_list_t *list, const char *path) {
-    if (list->count == list->cap) {
-        size_t cap = list->cap ? list->cap * 2 : 32;
-        char **grown = realloc(list->paths, cap * sizeof(*grown));
-        if (!grown) {
-            perror("realloc");
-            return false;
-        }
-        list->paths = grown;
-        list->cap = cap;
-    }
-    char *copy = strdup(path);
-    if (!copy) {
-        perror("strdup");
-        return false;
-    }
-    list->paths[list->count++] = copy;
-    return true;
-}
-
-static void list_free(file_list_t *list) {
-    for (size_t i = 0; i < list->count; i++) {
-        free(list->paths[i]);
-    }
-    free(list->paths);
-    *list = (file_list_t){0};
-}
-
-/* adds every regular file under dir_path, symbolic links are not followed */
-static bool collect_files(const char *dir_path, file_list_t *list, int depth) {
-    if (depth > DIR_DEPTH_MAX) {
-        fprintf(stderr, "directories nested too deep in %s\n", dir_path);
-        return false;
-    }
-    DIR *dir = opendir(dir_path);
-    if (!dir) {
-        perror(dir_path);
-        return false;
-    }
-
-    bool ok = true;
-    struct dirent *ent;
-    while (ok && (ent = readdir(dir)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
-            continue;
-        }
-
-        char path[PATH_MAX];
-        int n = snprintf(path, sizeof(path), "%s/%s", dir_path, ent->d_name);
-        if (n < 0 || (size_t)n >= sizeof(path)) {
-            fprintf(stderr, "path too long: %s/%s\n", dir_path, ent->d_name);
-            ok = false;
-            break;
-        }
-
-        struct stat st;
-        if (lstat(path, &st) != 0) {
-            perror(path);
-            ok = false;
-        } else if (S_ISDIR(st.st_mode)) {
-            ok = collect_files(path, list, depth + 1);
-        } else if (S_ISREG(st.st_mode)) {
-            ok = list_add(list, path);
-        }
-    }
-    closedir(dir);
-    return ok;
-}
-
-/* compares paths so that "ch2.xhtml" comes before "ch10.xhtml": the digits of both are read as numbers */
-static int natural_cmp(const void *pa, const void *pb) {
-    const char *a = *(const char *const *)pa;
-    const char *b = *(const char *const *)pb;
-    const char *x = a;
-    const char *y = b;
-
-    while (*x != '\0' && *y != '\0') {
-        if (isdigit((unsigned char)*x) && isdigit((unsigned char)*y)) {
-            while (*x == '0') {
-                x++;
-            }
-            while (*y == '0') {
-                y++;
-            }
-            size_t lx = 0;
-            size_t ly = 0;
-            while (isdigit((unsigned char)x[lx])) {
-                lx++;
-            }
-            while (isdigit((unsigned char)y[ly])) {
-                ly++;
-            }
-            if (lx != ly) {
-                return lx < ly ? -1 : 1;
-            }
-            const int diff = memcmp(x, y, lx);
-            if (diff != 0) {
-                return diff;
-            }
-            x += lx;
-            y += ly;
-        } else {
-            if (*x != *y) {
-                return (unsigned char)*x - (unsigned char)*y;
-            }
-            x++;
-            y++;
-        }
-    }
-    if (*x != *y) {
-        return (unsigned char)*x - (unsigned char)*y;
-    }
-    /* same name but for the zeros in front of a number */
-    return strcmp(a, b);
-}
-
-bool write_pdf(const char *pdf_path) {
+/* reads the stream to its end and writes the pdf, false if it fails or is broken */
+static bool write_stream(ops_queue_t *in, const char *pdf_path) {
     if (pdf_path == NULL || pdf_path[0] == '\0') {
         fprintf(stderr, "no path to write the pdf to\n");
-        return false;
-    }
-    if (clean_epub_dir[0] == '\0') {
-        fprintf(stderr, "nothing to write: the clean directory is not created (see render_epub)\n");
         return false;
     }
 
@@ -914,30 +511,15 @@ bool write_pdf(const char *pdf_path) {
         return false;
     }
 
-    /* the list is made before the pdf exists, so a pdf written inside the clean directory is not read */
-    file_list_t files = {0};
-    if (!collect_files(clean_epub_dir, &files, 0)) {
-        list_free(&files);
-        return false;
-    }
-    if (files.count == 0) {
-        fprintf(stderr, "no rendered file in %s\n", clean_epub_dir);
-        list_free(&files);
-        return false;
-    }
-    qsort(files.paths, files.count, sizeof(*files.paths), natural_cmp);
-
     pdf_t *pdf = calloc(1, sizeof(*pdf));
     if (!pdf) {
         perror("calloc");
-        list_free(&files);
         return false;
     }
     pdf->out = fopen(part_path, "wb");
     if (!pdf->out) {
         perror(part_path);
         free(pdf);
-        list_free(&files);
         return false;
     }
     pdf->ok = true;
@@ -945,13 +527,26 @@ bool write_pdf(const char *pdf_path) {
     printf("writing pdf %s\n", pdf_path);
     pdf_start(pdf);
 
-    scan_t scan;
+    layout_t layout;
+    layout_start(&layout, pdf);
+    alignas(8) unsigned char payload[OPS_MSG_MAX];
+    bool in_doc = false;
+    bool done = false;
     bool ok = true;
-    for (size_t i = 0; ok && i < files.count; i++) {
-        ok = convert_file(pdf, &scan, files.paths[i]);
+
+    while (ok && !done) {
+        uint32_t type;
+        size_t len;
+        if (!ops_queue_receive(in, &type, payload, sizeof(payload), &len)) {
+            fprintf(stderr, "the stream of ops was broken, no pdf written\n");
+            ok = false;
+            break;
+        }
+        ok = handle_op(&layout, &in_doc, &done, type, payload, len) && pdf->ok;
     }
+
     if (ok && pdf->pages == 0) {
-        fprintf(stderr, "no text found in %s, no pdf written\n", clean_epub_dir);
+        fprintf(stderr, "no text found, no pdf written\n");
         ok = false;
     }
     if (ok) {
@@ -974,6 +569,18 @@ bool write_pdf(const char *pdf_path) {
 
     free(pdf->offsets);
     free(pdf);
-    list_free(&files);
+    return ok;
+}
+
+bool write_pdf(ops_queue_t *in, const char *pdf_path) {
+    if (in == NULL) {
+        fprintf(stderr, "no stream of ops to write the pdf from\n");
+        return false;
+    }
+    const bool ok = write_stream(in, pdf_path);
+    if (!ok) {
+        /* the other thread may be waiting for room in the queue: tell it to stop */
+        ops_queue_abort(in);
+    }
     return ok;
 }
