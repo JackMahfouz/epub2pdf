@@ -42,6 +42,10 @@ add_executable(epub2pdf
         ops_queue.c
         include/convert.h
         convert.c
+        include/cleanup.h
+        cleanup.c
+        common/signal_ops.c
+        common/signal_ops.h
 )
 
 

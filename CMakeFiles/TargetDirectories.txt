@@ -1,0 +1,3 @@
+/home/jackisaac/Projects/epub2pdf/CMakeFiles/epub2pdf.dir
+/home/jackisaac/Projects/epub2pdf/CMakeFiles/edit_cache.dir
+/home/jackisaac/Projects/epub2pdf/CMakeFiles/rebuild_cache.dir

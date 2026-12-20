@@ -1,0 +1,42 @@
+file(REMOVE_RECURSE
+  "CMakeFiles/epub2pdf.dir/link.d"
+  "CMakeFiles/epub2pdf.dir/cleanup.c.o"
+  "CMakeFiles/epub2pdf.dir/cleanup.c.o.d"
+  "CMakeFiles/epub2pdf.dir/common/css_ops.c.o"
+  "CMakeFiles/epub2pdf.dir/common/css_ops.c.o.d"
+  "CMakeFiles/epub2pdf.dir/common/html_ops.c.o"
+  "CMakeFiles/epub2pdf.dir/common/html_ops.c.o.d"
+  "CMakeFiles/epub2pdf.dir/common/image_ops.c.o"
+  "CMakeFiles/epub2pdf.dir/common/image_ops.c.o.d"
+  "CMakeFiles/epub2pdf.dir/common/memory_ops.c.o"
+  "CMakeFiles/epub2pdf.dir/common/memory_ops.c.o.d"
+  "CMakeFiles/epub2pdf.dir/common/signal_ops.c.o"
+  "CMakeFiles/epub2pdf.dir/common/signal_ops.c.o.d"
+  "CMakeFiles/epub2pdf.dir/common/string_ops.c.o"
+  "CMakeFiles/epub2pdf.dir/common/string_ops.c.o.d"
+  "CMakeFiles/epub2pdf.dir/common/text_ops.c.o"
+  "CMakeFiles/epub2pdf.dir/common/text_ops.c.o.d"
+  "CMakeFiles/epub2pdf.dir/content_map.c.o"
+  "CMakeFiles/epub2pdf.dir/content_map.c.o.d"
+  "CMakeFiles/epub2pdf.dir/convert.c.o"
+  "CMakeFiles/epub2pdf.dir/convert.c.o.d"
+  "CMakeFiles/epub2pdf.dir/css_map.c.o"
+  "CMakeFiles/epub2pdf.dir/css_map.c.o.d"
+  "CMakeFiles/epub2pdf.dir/epub.c.o"
+  "CMakeFiles/epub2pdf.dir/epub.c.o.d"
+  "CMakeFiles/epub2pdf.dir/epub2pdf.c.o"
+  "CMakeFiles/epub2pdf.dir/epub2pdf.c.o.d"
+  "CMakeFiles/epub2pdf.dir/ops_queue.c.o"
+  "CMakeFiles/epub2pdf.dir/ops_queue.c.o.d"
+  "CMakeFiles/epub2pdf.dir/pdf.c.o"
+  "CMakeFiles/epub2pdf.dir/pdf.c.o.d"
+  "CMakeFiles/epub2pdf.dir/render.c.o"
+  "CMakeFiles/epub2pdf.dir/render.c.o.d"
+  "epub2pdf"
+  "epub2pdf.pdb"
+)
+
+# Per-language clean rules from dependency scanning.
+foreach(lang C)
+  include(CMakeFiles/epub2pdf.dir/cmake_clean_${lang}.cmake OPTIONAL)
+endforeach()

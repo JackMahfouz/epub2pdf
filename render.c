@@ -8,6 +8,7 @@
 #include <common/html_ops.h>
 #include <common/image_ops.h>
 #include <common/macros.h>
+#include <common/signal_ops.h>
 #include <common/string_ops.h>
 #include <common/text_ops.h>
 #include <content_map.h>
@@ -844,6 +845,10 @@ static bool load_all_css(void) {
 }
 
 static bool render_item(const content_item_t *item, ops_queue_t *out) {
+    if (stop_requested()) {
+        fprintf(stderr, "stopped by a signal, %s and the documents after it are not rendered\n", item->path);
+        return false;
+    }
     printf("rendering %s\n", item->path);
 
     if (item->length == item->size) {

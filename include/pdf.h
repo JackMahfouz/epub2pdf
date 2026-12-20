@@ -36,4 +36,9 @@
  * if it is waiting for room in it, stops */
 bool write_pdf(ops_queue_t *in, const char *pdf_path);
 
+/* deletes the .part file write_pdf is writing, if there is one right now, and does nothing otherwise. write_pdf
+ * removes it itself on every failure, this is for the process that is ending around it (see prerun in cleanup.h).
+ * the final pdf is never touched */
+void pdf_discard_partial(void);
+
 #endif //EPUB2PDF_PDF_H

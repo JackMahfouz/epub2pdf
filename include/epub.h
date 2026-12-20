@@ -17,11 +17,15 @@ bool create_epub_temp(char* epub_file);
 
 bool extract_epub(const char* epub_path);
 
-bool delete_epub_dir();
+/* removes temp_epub_dir with everything in it, and forgets its path (it is "" afterwards).
+ * returns false, doing nothing, if there is no temp dir: it was never created, or is already deleted.
+ * it is also false if the removal fails, then the path is kept */
+bool delete_epub_dir(void);
 
 /* creates clean_epub_dir next to the epub temp directory, temp_epub_dir must be set */
 bool create_clean_dir(void);
 
+/* removes clean_epub_dir like delete_epub_dir does the epub temp directory */
 bool delete_clean_dir(void);
 
 /* creates every missing parent directory of full_path, returns 0 on success */

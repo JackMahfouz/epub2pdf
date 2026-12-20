@@ -11,10 +11,12 @@
 #include <pdf.h>
 #include <common/macros.h>
 #include <common/memory_ops.h>
+#include <common/signal_ops.h>
 #include <draw_ops.h>
 #include <limits.h>
 #include <stdalign.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -497,6 +499,19 @@ static bool handle_op(layout_t *s, bool *in_doc, bool *done, uint32_t type, cons
     }
 }
 
+/* the .part file being written, for pdf_discard_partial: a process that ends in the middle of the pdf (exit
+ * called from another thread) never reaches the unlink at the end of write_stream. the path is stored before
+ * the flag is raised and is only read while it is up, so the two threads never touch it at the same time */
+static char open_part_path[PATH_MAX];
+static atomic_bool open_part = false;
+
+void pdf_discard_partial(void) {
+    if (atomic_load_explicit(&open_part, memory_order_acquire)) {
+        unlink(open_part_path);
+        atomic_store_explicit(&open_part, false, memory_order_release);
+    }
+}
+
 /* reads the stream to its end and writes the pdf, false if it fails or is broken */
 static bool write_stream(ops_queue_t *in, const char *pdf_path) {
     if (pdf_path == NULL || pdf_path[0] == '\0') {
@@ -523,6 +538,8 @@ static bool write_stream(ops_queue_t *in, const char *pdf_path) {
         return false;
     }
     pdf->ok = true;
+    memcpy(open_part_path, part_path, (size_t)n + 1);
+    atomic_store_explicit(&open_part, true, memory_order_release);
 
     printf("writing pdf %s\n", pdf_path);
     pdf_start(pdf);
@@ -537,6 +554,11 @@ static bool write_stream(ops_queue_t *in, const char *pdf_path) {
     while (ok && !done) {
         uint32_t type;
         size_t len;
+        if (stop_requested()) {
+            fprintf(stderr, "stopped by a signal, no pdf written\n");
+            ok = false;
+            break;
+        }
         if (!ops_queue_receive(in, &type, payload, sizeof(payload), &len)) {
             fprintf(stderr, "the stream of ops was broken, no pdf written\n");
             ok = false;
@@ -563,7 +585,9 @@ static bool write_stream(ops_queue_t *in, const char *pdf_path) {
     }
     if (!ok) {
         unlink(part_path);
-    } else {
+    }
+    atomic_store_explicit(&open_part, false, memory_order_release);
+    if (ok) {
         printf("pdf written: %zu pages\n", pdf->pages);
     }
 

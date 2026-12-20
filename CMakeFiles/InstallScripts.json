@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/jackisaac/Projects/epub2pdf/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

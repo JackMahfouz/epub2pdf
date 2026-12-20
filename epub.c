@@ -2,6 +2,7 @@
 // Created by jinix-c-machine on 12/13/26.
 //
 #include <epub.h>
+#include <common/signal_ops.h>
 #include <libgen.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -46,11 +47,19 @@ bool create_epub_temp(char* epub_file) {
     printf("epub_path in create_epub_temp  %s\n", epub_file);
     char* name = basename(epub_file);
     printf("epub basename %s\n", name);
-    sprintf(temp_epub_dir, "%s%s", TEMPDIR,name);
-    // temp_epub_dir = strcat((char*) TEMPDIR, name);
+    /* the name comes from the command line, so it can be longer than the buffer */
+    int n = snprintf(temp_epub_dir, sizeof(temp_epub_dir), "%s%s", TEMPDIR, name);
+    if (n < 0 || (size_t)n >= sizeof(temp_epub_dir)) {
+        fprintf(stderr, "epub file name too long: %s\n", name);
+        temp_epub_dir[0] = '\0';
+        return false;
+    }
     printf("temp_epub_dir %s\n", temp_epub_dir);
     if (mkdir(temp_epub_dir, S_IRWXU)) {
-        fprintf(stderr, "cannot create directory %s",temp_epub_dir);
+        fprintf(stderr, "cannot create directory %s: %s\n", temp_epub_dir, strerror(errno));
+        /* the path is forgotten, delete_epub_dir must never remove a directory we did not create,
+         * for example the one an earlier run left behind */
+        temp_epub_dir[0] = '\0';
         return false;
     }
     return true;
@@ -97,6 +106,11 @@ bool extract_epub(const char *epub_path) {
     char buf[8192];
 
     for (zip_uint64_t i = 0; i < (zip_uint64_t)num_entries; i++) {
+        if (stop_requested()) {
+            fprintf(stderr, "stopped by a signal, the epub is not fully extracted\n");
+            ok = false;
+            break;
+        }
         zip_stat_t st;
         zip_stat_init(&st);
         if (zip_stat_index(za, i, 0, &st) != 0 || !(st.valid & ZIP_STAT_NAME)) {
@@ -232,11 +246,16 @@ static int remove_tree(const char *path) {
 }
 
 bool delete_epub_dir(void) {
-    printf("delete_epub %s\n", temp_epub_dir);
     if (temp_epub_dir[0] == '\0') {
         return false;
     }
-    return remove_tree(temp_epub_dir) == 0;
+    printf("delete_epub %s\n", temp_epub_dir);
+    if (remove_tree(temp_epub_dir) != 0) {
+        return false;
+    }
+    /* gone: a second call has nothing to do, and the path must not be used for anything else */
+    temp_epub_dir[0] = '\0';
+    return true;
 }
 
 bool create_clean_dir(void) {
@@ -265,7 +284,11 @@ bool delete_clean_dir(void) {
         return false;
     }
     printf("delete_clean %s\n", clean_epub_dir);
-    return remove_tree(clean_epub_dir) == 0;
+    if (remove_tree(clean_epub_dir) != 0) {
+        return false;
+    }
+    clean_epub_dir[0] = '\0';
+    return true;
 }
 
 char *read_epub_file(const char *path, size_t max_size, size_t *size) {

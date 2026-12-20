@@ -2,6 +2,7 @@
 // Created by jackisaac on 12/18/26.
 //
 #include <convert.h>
+#include <common/signal_ops.h>
 #include <epub.h>
 #include <ops_queue.h>
 #include <pdf.h>
@@ -30,6 +31,11 @@ static bool convert(const char *pdf_path, size_t queue_capacity) {
      * thread and leave the unfinished pdf behind, so it is refused before anything starts */
     if (temp_epub_dir[0] == '\0') {
         fprintf(stderr, "nothing to convert: the epub is not extracted (see create_epub_temp)\n");
+        return false;
+    }
+
+    if (stop_requested()) {
+        fprintf(stderr, "stopped by a signal before the conversion started\n");
         return false;
     }
 
